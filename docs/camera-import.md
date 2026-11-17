@@ -41,9 +41,9 @@ not install or update the server checkout automatically.
 
 1. Copy and verify both original pairs in the local library.
 2. Check SSH access and available server disk space. The low-disk workflow reserves
-   2× raw size + the largest single lens file + 5 GiB before upload. For four
-   similarly sized files this is about 2.25× raw size + 5 GiB. It rechecks disk
-   space before each conversion, solve and state export.
+   2× raw size + 5 GiB before upload: one raw copy, one base and a working reserve.
+   Temporary lens MP4s are released before the base is written. The worker rechecks
+   disk space before each conversion, solve and state export.
 3. Upload to a staging directory, then publish the complete job. Failed uploads
    can be retried; a submitted session does not create a second remote job.
 4. The Linux worker verifies all hashes again, synchronizes cameras and runs

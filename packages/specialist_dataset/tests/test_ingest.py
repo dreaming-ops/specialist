@@ -119,12 +119,12 @@ def test_server_space_gate_runs_before_scp(
     ingest.submit(root, "take1", config)
 
 
-def test_low_disk_budget_is_derived_from_largest_lens() -> None:
+def test_low_disk_budget_allows_nonoverlapping_lens_and_base_phases() -> None:
   job = {
     "hands": {
       "left": {"files": [{"size": 30}, {"size": 20}]},
       "right": {"files": [{"size": 40}, {"size": 10}]},
     }
   }
-  # Raw upload is counted separately. Conversion reserves one base and one lens.
-  assert ingest.conversion_space(job) == 100 + 40 + ingest.DISK_RESERVE
+  # Raw upload is counted separately. Temporary lenses are gone before base write.
+  assert ingest.conversion_space(job) == 100 + ingest.DISK_RESERVE

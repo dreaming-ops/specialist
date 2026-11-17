@@ -17,9 +17,13 @@ DISK_RESERVE = 5 * 1024**3
 
 
 def conversion_space(job: dict[str, Any]) -> int:
-  """Additional free bytes after upload: one base, one lens and working reserve."""
+  """Additional free bytes after upload: one base and working reserve.
+
+  Each temporary lens MP4 is released before the base is written, so these
+  phases do not add to each other's disk requirement.
+  """
   sizes = [int(f["size"]) for h in job["hands"].values() for f in h["files"]]
-  return sum(sizes) + max(sizes) + DISK_RESERVE
+  return sum(sizes) + DISK_RESERVE
 
 
 def read_json(path: Path) -> dict[str, Any]:
