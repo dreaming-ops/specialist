@@ -7,7 +7,7 @@ import pytest
 from rerun.chunk import Chunk
 from specialist_dataset import schema
 
-from specialist.record.video import normalize_h264, video_chunks
+from specialist.record.video import materialized_video, normalize_h264, video_chunks
 from tests.record_fixtures import encode_clip
 
 _FRAMES = 12
@@ -81,6 +81,24 @@ def test_normalize_and_chunks(clean_clip: Path) -> None:
   assert sync[0] is True
 
 
+def test_materialized_lens_survives_deleted_temporary_mp4(
+  h264_clip: Path, tmp_path: Path
+) -> None:
+  temporary = tmp_path / "temporary.mp4"
+  stream = materialized_video(h264_clip, temporary, "image/cam/front", 0.5, _WHOLE_CLIP)
+  assert not temporary.exists()
+  assert h264_clip.exists()
+  chunks = stream.to_chunks()
+  rows = [
+    row
+    for c in chunks
+    if _samples(c)
+    for row in c.to_record_batch().column(schema.TIMELINE)
+  ]
+  assert len(rows) == _FRAMES
+  assert rows[0].value == 500_000_000
+
+
 def test_time_shift(clean_clip: Path) -> None:
   _, unshifted, _ = _collect(clean_clip, shift=0.0)
   _, shifted, _ = _collect(clean_clip, shift=0.5)
@@ -121,3 +139,76 @@ def test_dropped_sync_sample_markers_fail_ingest(tmp_path: Path) -> None:
   stream = video_chunks(clean, "image/cam/front", time_shift=0.0, window=_WHOLE_CLIP)
   with pytest.raises(RuntimeError, match="randomly accessible"):
     stream.to_chunks()
+
+
+@pytest.mark.parametrize("rate", [30.0, 30000 / 1001])
+@pytest.mark.parametrize(
+  "shift,window",
+  [
+    (0.0, (2.2, 4.3)),
+    (-1.873, (1.4, 4.1)),
+    (0.0, (0.0, 1.0)),
+    (0.0, (8.8, 10.0)),
+    (1 / 60, (2.2, 4.3)),
+    (1001 / 60000, (8.8, 10.0)),
+  ],
+)
+def test_windowed_remux_preserves_frames_and_session_clock(
+  tmp_path: Path, rate: float, shift: float, window: tuple[float, float]
+) -> None:
+  """Real synthetic H.264: seek, GOP tails, fractional clocks, and end of file."""
+  clip = encode_clip(tmp_path / "source.mp4", 300, rate=rate, gop=15)
+  full = normalize_h264(clip, tmp_path / "full.mp4")
+
+  def samples(stream):
+    rows = []
+    for chunk in stream.to_chunks():
+      if not _samples(chunk):
+        continue
+      batch = chunk.to_record_batch()
+      rows.extend(
+        zip(
+          [v.value for v in batch.column(schema.TIMELINE)],
+          batch.column(schema.KEYFRAME_TIMELINE).to_pylist(),
+          batch.column("VideoStream:sample").to_pylist(),
+          strict=True,
+        )
+      )
+    return rows
+
+  expected = samples(video_chunks(full, "image/cam/front", shift, window))
+  actual = samples(
+    materialized_video(clip, tmp_path / "short.mp4", "image/cam/front", shift, window)
+  )
+  assert actual and len(actual) == len(expected)
+  for (ta, ka, pa), (te, ke, pe) in zip(actual, expected, strict=True):
+    assert abs(ta - te) <= 1
+    assert ka == ke
+    assert pa == pe  # Same compressed samples, without re-encoding.
+  assert not (tmp_path / "short.mp4").exists()
+  assert clip.exists()
+
+
+def test_seeked_mp4_is_smaller_and_retains_absolute_packet_timestamps(
+  tmp_path: Path,
+) -> None:
+  import av
+
+  from specialist.record.video import _remux_window
+
+  clip = encode_clip(tmp_path / "source.mp4", 1800, rate=30, gop=15)
+  bounds = _remux_window(clip, (40.2, 42.3))
+  assert bounds is not None
+  partial = normalize_h264(clip, tmp_path / "short.mp4", seek=bounds[0], stop=bounds[1])
+  assert partial.stat().st_size < clip.stat().st_size / 4
+  with av.open(str(partial)) as container:
+    packets = [p for p in container.demux(container.streams.video[0]) if p.size]
+    assert packets[0].is_keyframe
+    assert float(packets[0].pts * packets[0].time_base) == pytest.approx(40.0)
+    assert float(packets[-1].pts * packets[-1].time_base) > 42.3
+
+
+def test_b_frame_capture_uses_original_compatibility_path(h264_clip: Path) -> None:
+  from specialist.record.video import _remux_window
+
+  assert _remux_window(h264_clip, (0.1, 0.2)) is None

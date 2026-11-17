@@ -47,9 +47,11 @@ class Frame:
 def cpu_budget() -> int:
   """Cores this process may actually run on."""
   affinity = getattr(os, "sched_getaffinity", None)
-  if affinity is not None:
-    return len(affinity(0))
-  return os.cpu_count() or 8
+  available = len(affinity(0)) if affinity is not None else (os.cpu_count() or 8)
+  requested = int(os.environ.get("SPECIALIST_CPU_BUDGET", available))
+  if requested < 1:
+    raise ValueError("SPECIALIST_CPU_BUDGET must be positive")
+  return min(available, requested)
 
 
 def parallel_map(

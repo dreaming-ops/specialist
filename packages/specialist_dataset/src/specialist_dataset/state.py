@@ -38,24 +38,34 @@ def hold(
   anchor_distance: Float64Array,
   speed: Float64Array,
   span: tuple[float, float],
+  *,
+  min_duration: float = _HOLD_MIN_DURATION,
+  head_fraction: float = _HOLD_HEAD,
 ) -> float:
-  """When the start hold ends; refuses one too short or ending past the first tenth."""
+  """End of the closest slow span that satisfies the duration and start window."""
   slow = speed <= _HOLD_SPEED
   if not slow.any():
     raise ValueError("the gripper never slows near an anchor")
-  i = int(np.argmin(np.where(slow, anchor_distance, np.inf)))
-  lo, hi = i, i
-  while lo > 0 and slow[lo - 1]:
-    lo -= 1
-  while hi < len(slow) - 1 and slow[hi + 1]:
-    hi += 1
-  if times[hi] - times[lo] < _HOLD_MIN_DURATION:
+  edges = np.flatnonzero(np.diff(np.r_[False, slow, False].astype(int)))
+  runs = [
+    (int(lo), int(stop) - 1) for lo, stop in zip(edges[::2], edges[1::2], strict=True)
+  ]
+  long_enough = [(lo, hi) for lo, hi in runs if times[hi] - times[lo] >= min_duration]
+  deadline = span[0] + head_fraction * (span[1] - span[0])
+  initial = [(lo, hi) for lo, hi in long_enough if times[hi] <= deadline]
+  # A brief closer approach must not hide a qualifying hold a few moments later.
+  # Retain the existing diagnostic when no span satisfies both requirements.
+  lo, hi = min(
+    initial or long_enough or runs,
+    key=lambda run: float(anchor_distance[run[0] : run[1] + 1].min()),
+  )
+  if times[hi] - times[lo] < min_duration:
     raise ValueError(
       f"the closest slow anchor approach lasts {times[hi] - times[lo]:.2f} s, "
-      f"under the {_HOLD_MIN_DURATION} s hold"
+      f"under the {min_duration} s hold"
     )
   at = (times[hi] - span[0]) / (span[1] - span[0])
-  if at > _HOLD_HEAD:
+  if at > head_fraction:
     raise ValueError(f"the hold ends at {at:.0%} of the capture, past its first tenth")
   return float(times[hi])
 

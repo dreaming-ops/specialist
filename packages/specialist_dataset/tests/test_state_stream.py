@@ -144,6 +144,24 @@ def test_hold_refuses_a_touch_in_passing_or_a_late_gesture() -> None:
     hold(*_approach((50.0, 52.0)), (0.0, 100.0))
 
 
+def test_brief_closer_approach_does_not_hide_a_valid_initial_hold() -> None:
+  t = np.arange(0.0, 5.01, 0.01)
+  distance, speed = np.full_like(t, 0.54), np.full_like(t, 0.3)
+  touch = (t >= 0.5) & (t <= 0.65)
+  stationary = (t >= 0.8) & (t <= 4.9)
+  distance[touch], speed[touch], speed[stationary] = 0.52, 0.1, 0.05
+  assert hold(
+    t, distance, speed, (0.0, 5.0), min_duration=1.0, head_fraction=1.0
+  ) == pytest.approx(4.9)
+
+
+def test_later_closer_hold_does_not_hide_a_valid_start_hold() -> None:
+  t, distance, speed = _approach((2.0, 4.0))
+  late = (t >= 50.0) & (t <= 52.0)
+  distance[late], speed[late] = 0.1, 0.0
+  assert hold(t, distance, speed, (0.0, 100.0)) == pytest.approx(4.0, abs=0.1)
+
+
 def _tapping(t: Float64Array, at: list[float], magnitude: float) -> Float64Array:
   accel = np.zeros((len(t), 3))
   accel[:, 2] = 9.8 + 0.2 * np.sin(3.0 * t)

@@ -182,6 +182,21 @@ def test_frame_jobs_collect_tags_and_orb_per_frame() -> None:
   assert jobs.orb == []
 
 
+def test_repeated_parallel_frame_jobs_release_native_detectors() -> None:
+  """Exercise native detection and teardown in two simultaneous camera pools."""
+  frames = translating_frames(5, 2, seed=4)
+
+  def detect(_camera: int) -> None:
+    with _FrameJobs(len(frames), 0) as jobs:
+      for k, frame in enumerate(frames):
+        jobs.submit(k, frame)
+    assert jobs.tags == [[] for _ in frames]
+
+  with ThreadPoolExecutor(max_workers=2) as cameras:
+    for _ in range(8):
+      list(cameras.map(detect, range(2)))
+
+
 def test_max_track_span_bounds_the_revisit_gap(
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
