@@ -52,10 +52,13 @@ not install or update the server checkout automatically.
    base and review layer on the server, as described in
    [Continuous episodes](continuous-episodes.md).
 6. After reviewed boundaries are uploaded and processing resumed, release the full
-   review base and convert, estimate and write state for **one episode at a time**.
-   Release each episode's base only after successful state export and a checkpoint.
-   The hand choices from import are used explicitly in the final state; they are
-   not inferred from motion.
+   review base. Prepare the selected episodes in one converter run: load telemetry
+   and resolve synchronization once for that run, then seek to each episode's video
+   window. Both lens pairs, calibration and original session timestamps are preserved.
+7. Use up to **two GPU workers**, one episode with both hands per GPU. Prepare the
+   next episode while workers estimate and export. Keep at most three unfinished
+   episodes (two when only one GPU is available). Release each generated base only
+   after its result is checkpointed. Imported hand identities remain explicit.
 
 Conversion keeps at most one temporary normalized lens MP4 on disk. Compressed
 video chunks are collected in memory, as in the existing base writer; the worker
@@ -64,6 +67,40 @@ retained, along with manifests, estimates, visualizations and final training sta
 The full Rerun review video is available until review is confirmed; afterwards it
 can be regenerated from the originals. A very large individual episode or growing
 outputs can still trigger a later space check. Free space and use `resume` to retry.
+
+For seekable H.264 without B-frames and with zero-origin timestamps, conversion
+copies only the required video window, including the complete boundary GOPs,
+without re-encoding. Other inputs use the existing full-remux compatibility path.
+The converter restores the original video clock after reading each cut MP4.
+
+Workers are isolated with `CUDA_VISIBLE_DEVICES`; each handles both cameras and
+the joint solve on its assigned GPU. CPU thread budgets are divided between them.
+Tag detection runs across frame workers with one native AprilTag thread per
+detector, avoiding a native worker-pool crash observed during synthetic stress tests.
+The GPU selector respects inherited device visibility and requires at least 8 GiB
+free per device. With less than 32 GiB available system RAM, it selects one worker.
+Set `processing_workers` to `1` in the import manifest to request a single worker.
+
+Disk reservations account for concurrent stages and retain a shared 5 GiB reserve.
+Preparation waits for active work to release space when necessary. A technical
+failure stops new work, drains already-started workers, and leaves checkpointed
+results available for `resume`. Boundaries cannot change after export has started.
+Per-episode logs are in `output/processing_logs/`; `progress.json` records preparation,
+estimation and export times. `status.json` lists active episodes and their GPUs.
+
+Synthetic checks (no camera recordings required):
+
+```bash
+python -m pytest
+python scripts/check_gpu_workers.py --output logs/synthetic-gpu-check.json
+```
+
+The GPU check generates images with a known two-pixel displacement for two camera
+streams per worker and solves a known linear system in two concurrent processes.
+It requires two available GPUs;
+ordinary unit tests use synthetic inputs and simulated worker stages.
+See [Synthetic validation results](parallel-processing-validation.md) for the
+checks performed before enabling this workflow.
 
 The interface shows copy/upload progress, not percentage or live remote job
 progress. To inspect the server job:

@@ -13,12 +13,8 @@ from pupil_apriltags import Detector
 from specialist_camera import MeiParams, mei_project, mei_unproject
 from specialist_dataset.fiducials import TAG_FAMILY, tag_corners_local
 
-from specialist.vi_ba.features import cpu_budget
-
 Float64Array = npt.NDArray[np.float64]
 
-# Cap on the detector's own thread pool.
-_DETECT_THREADS = 16
 # Pixels of margin around a followed tag's last quad in a windowed search.
 _FOLLOW_MARGIN = 160
 # Below this decision margin a decode is texture, not a tag; real tags score 10 and up.
@@ -59,9 +55,10 @@ def _thread_detector() -> Detector:
   """This thread's detector (~160 MB), built on first use."""
   got = getattr(_local, "detector", None)
   if got is None:
-    got = _OrderedTeardownDetector(
-      families=TAG_FAMILY, nthreads=max(1, min(_DETECT_THREADS, cpu_budget()) // 4)
-    )
+    # The bundled AprilTag workerpool can return while native tasks still run,
+    # corrupting its task array during teardown. Parallelize across frames in
+    # our outer pools; a single native thread bypasses that unsafe workerpool.
+    got = _OrderedTeardownDetector(families=TAG_FAMILY, nthreads=1)
     _local.detector = got
   return got
 

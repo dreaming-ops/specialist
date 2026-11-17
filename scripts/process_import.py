@@ -9,10 +9,10 @@ import sys
 import traceback
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from specialist.ingest import (  # noqa: E402
-  DISK_RESERVE,
   conversion_space,
   read_json,
   verify_job,
@@ -56,7 +56,7 @@ def process(folder: Path, resume: bool) -> None:
       return
     try:
       status("queued")
-      # A single worker holds the GPU/disk-intensive processing slot per checkout.
+      # One import job owns the checkout; its episode workers run concurrently.
       with (repo / ".import-processing.lock").open("w") as queue_lock:
         fcntl.flock(queue_lock, fcntl.LOCK_EX)
         status("verifying")
@@ -133,83 +133,53 @@ def process(folder: Path, resume: bool) -> None:
         progress.setdefault("rejected", {})
         # Full review video is reconstructible from the retained INSV originals.
         discard_base(output / "base" / f"{session_id}.rrd", output)
+        from scripts.convert import Args as ConvertArgs
+        from scripts.convert import main as convert_episodes
+        from specialist.episode_pipeline import EpisodePipeline, available_gpus
+
+        pending = tuple(
+          e["episode_id"]
+          for e in manifest["episodes"]
+          if e["episode_id"] not in progress["completed"]
+          and e["episode_id"] not in progress["rejected"]
+        )
         for episode in manifest["episodes"]:
-          identifier = episode["episode_id"]
-          base = output / "base" / f"{session_id}_{identifier}.rrd"
-          if identifier in progress["completed"] or identifier in progress["rejected"]:
-            discard_base(base, output)
-            continue
-          discard_base(base, output)
-          require_space(folder, conversion_space(job))
-          status("splitting", episode=identifier)
-          run(
-            "convert",
-            *conversion,
-            "--episodes",
-            str(manifest_path),
-            "--episode-id",
-            identifier,
-            "--overwrite",
-          )
-          # The solver stages lens video from this one episode's base.
-          require_space(folder, base.stat().st_size + DISK_RESERVE)
-          status("estimating", episode=identifier)
-          # Default anchor IDs match Specialist's supplied tags.
-          run(
-            "estimate",
-            "--base",
-            str(base),
-            "--output-dir",
-            str(output),
-            "--anchor.tag-ids",
-            *[str(i) for i in job.get("anchor_ids", [0, 1])],
-            "--overwrite",
-          )
-          status("writing_state", episode=identifier)
-          require_space(folder, base.stat().st_size + DISK_RESERVE)
-          report_path = output / "rejections" / f"{session_id}_{identifier}.json"
-          report_path.unlink(missing_ok=True)
-          try:
-            run(
-              "state",
-              "--base",
-              str(base),
-              "--output-dir",
-              str(output),
-              "--left-slot",
-              left_slot,
-              "--rejection-report",
-              str(report_path),
-              "--overwrite",
+          if episode["episode_id"] not in pending:
+            discard_base(
+              output / "base" / f"{session_id}_{episode['episode_id']}.rrd", output
             )
-          except subprocess.CalledProcessError as exc:
-            if exc.returncode != 3 or not report_path.is_file():
-              raise
-            report = read_json(report_path)
-            if not (
-              report.get("version") == 1
-              and report.get("check") == "initial_hold"
-              and report.get("session_id") == f"{session_id}_{identifier}"
-              and report.get("source_session") == session_id
-              and report.get("episode_id") == identifier
-              and isinstance(report.get("reason"), str)
-            ):
-              raise
-            progress["rejected"][identifier] = report
-            write_json(progress_path, progress)
-            print(f"Rejected {identifier}: {report['reason']}", flush=True)
-            discard_base(base, output)
-            continue
-          progress["completed"].append(identifier)
-          write_json(progress_path, progress)
-          discard_base(base, output)
+        if pending:
+          devices = available_gpus(job.get("processing_workers", 2))
+          pipeline = EpisodePipeline(
+            folder, repo, session_id, left_slot, job, progress, devices, status
+          )
+          try:
+            convert_episodes(
+              ConvertArgs(
+                input_insvs=tuple(Path(p) for p in masters),
+                output_dir=output,
+                episodes=manifest_path,
+                episode_ids=pending,
+                low_disk=True,
+                imu_sync_fallback=True,
+                overwrite=True,
+              ),
+              before_export=pipeline.before_export,
+              after_export=pipeline.after_export,
+              temporary_dir=temporary,
+            )
+          except BaseException:
+            pipeline.finish(failed=True)
+            raise
+          else:
+            pipeline.finish()
         status(
           "complete_with_rejections" if progress["rejected"] else "complete",
           episodes=len(progress["completed"]),
           rejected=len(progress["rejected"]),
           output=str(output),
         )
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
       status("failed", error=str(exc), log=str(folder / "worker.log"))
       traceback.print_exc()
       raise

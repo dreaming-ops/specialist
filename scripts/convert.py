@@ -8,6 +8,7 @@ import json
 import re
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -59,6 +60,9 @@ class Args:
   # Export just this reviewed episode, for sequential processing.
   episode_id: str | None = None
 
+  # Export this set in one preparation pass (used by the bounded import queue).
+  episode_ids: tuple[str, ...] | None = None
+
   # Keep only one temporary lens MP4 on disk; compressed chunks live in memory.
   low_disk: bool = False
 
@@ -80,7 +84,13 @@ def session_name(master: Path, serial: str) -> str:
   return f"{stamp[1]}_{serial}"
 
 
-def main(args: Args) -> None:
+def main(
+  args: Args,
+  *,
+  before_export: Callable[[Episode, Path], None] | None = None,
+  after_export: Callable[[Episode, Path], None] | None = None,
+  temporary_dir: Path | None = None,
+) -> None:
   sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
   loaded = [load_insv(master) for master in args.input_insvs]
   serials = [str(insv.capture.get("serial_number", "")) for insv in loaded]
@@ -139,8 +149,12 @@ def main(args: Args) -> None:
 
   if args.detect_episodes and args.episodes:
     raise SystemExit("choose --detect-episodes or --episodes, not both")
-  if args.episode_id is not None and args.episodes is None:
-    raise SystemExit("--episode-id requires --episodes")
+  if args.episode_id is not None and args.episode_ids is not None:
+    raise SystemExit("choose --episode-id or --episode-ids, not both")
+  if (
+    args.episode_id is not None or args.episode_ids is not None
+  ) and args.episodes is None:
+    raise SystemExit("episode selection requires --episodes")
   exports: list[tuple[str, tuple[float, float], Episode | None]] = [
     (session_id, window, None)
   ]
@@ -150,9 +164,14 @@ def main(args: Args) -> None:
       (f"{session_id}_{e.episode_id}", (e.capture_start, e.capture_end), e)
       for e in episodes
       if args.episode_id is None or e.episode_id == args.episode_id
+      if args.episode_ids is None or e.episode_id in args.episode_ids
     ]
     if not exports:
       raise SystemExit(f"episode {args.episode_id!r} is not in the reviewed manifest")
+    if args.episode_ids is not None and {
+      e[2].episode_id for e in exports if e[2]
+    } != set(args.episode_ids):
+      raise SystemExit("some selected episodes are not in the reviewed manifest")
   # Preflight all output paths before writing any episode.
   for name, _, _ in exports:
     target = schema.layer_rrd(args.output_dir, schema.BASE, name)
@@ -196,7 +215,7 @@ def main(args: Args) -> None:
     )
     print(f"Review {review_path}: {len(candidates)} candidate episodes; {warnings}")
 
-  with tempfile.TemporaryDirectory(prefix="remux-") as tmp:
+  with tempfile.TemporaryDirectory(prefix="remux-", dir=temporary_dir) as tmp:
     videos = {}
     for master, capture, slot in zip(args.input_insvs, captures, slots, strict=True):
       for lens, src in (("front", master), ("rear", capture.rear_path)):
@@ -206,6 +225,9 @@ def main(args: Args) -> None:
           else normalize_h264(src, Path(tmp) / f"{slot}_{lens}.mp4")
         )
     for name, selected, episode in exports:
+      out_path = schema.layer_rrd(args.output_dir, schema.BASE, name)
+      if episode and before_export:
+        before_export(episode, out_path)
       video_streams = []
       sidecars = []
       for master, insv, slot, offset, confidence, clock_method in zip(
@@ -254,6 +276,8 @@ def main(args: Args) -> None:
           encoding="utf-8",
         )
       print(f"Wrote {out_path} ({out_path.stat().st_size / 1e6:.1f} MB)")
+      if episode and after_export:
+        after_export(episode, out_path)
 
 
 if __name__ == "__main__":

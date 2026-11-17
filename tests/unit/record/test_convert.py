@@ -117,3 +117,94 @@ def test_split_preserves_clock_and_telemetry_windows(
   assert metadata["task"] == "stack"
   assert metadata["source_session"] == name
   assert not (tmp_path / "base" / f"{name}.rrd").exists()
+
+
+def test_batched_synthetic_video_and_telemetry_prepare_cameras_once(
+  tmp_path, monkeypatch
+):
+  import json
+  import shutil
+  from dataclasses import replace
+
+  import numpy as np
+  from specialist_dataset import schema
+  from specialist_dataset.episodes import Episode, manifest
+  from specialist_dataset.read import Recording
+
+  from tests.record_fixtures import encode_clip, synthetic_insv
+
+  clip = encode_clip(tmp_path / "synthetic.mp4", 360, rate=30, gop=15)
+  masters = tuple(tmp_path / f"VID_20260101_120000_00_00{i}.insv" for i in (1, 2))
+  for master in masters:
+    shutil.copyfile(clip, master)
+    shutil.copyfile(clip, master.with_name(master.name.replace("_00_", "_10_")))
+  loaded, sync_calls = [], []
+  t = np.arange(0, 12, 0.01)
+
+  def load(path):
+    loaded.append(path)
+    index = masters.index(path)
+    return replace(
+      synthetic_insv(),
+      capture={"serial_number": f"synthetic{index}"},
+      imu_timestamps=t,
+      gyro=np.zeros((len(t), 3)),
+      accel=np.tile([0.0, 0.0, 9.81], (len(t), 1)),
+      exposure_timestamps=t,
+      exposure_durations=np.full(len(t), 0.002),
+    )
+
+  def sync(*args):
+    sync_calls.append(args)
+    return SimpleNamespace(offset=0.27, peak_ratio=4.0)
+
+  monkeypatch.setattr(convert, "load_insv", load)
+  monkeypatch.setattr(convert, "sync_two_captures", sync)
+  monkeypatch.setattr(
+    convert.sys,
+    "stdout",
+    SimpleNamespace(
+      reconfigure=lambda **_kw: None, write=lambda _s: None, flush=lambda: None
+    ),
+  )
+  sid = session_name(masters[0], "synthetic0")
+  episodes = [
+    Episode("ep0001", 1.0, 4.0, 4.2),
+    Episode("ep0002", 5.0, 8.0, 8.2),
+    Episode("ep0003", 9.0, 11.1, 11.4),
+  ]
+  data = manifest(sid, [], episodes, [])
+  data["reviewed"] = True
+  review = tmp_path / "review.json"
+  review.write_text(json.dumps(data))
+  callbacks = []
+  convert.main(
+    convert.Args(
+      input_insvs=masters,
+      output_dir=tmp_path / "out",
+      episodes=review,
+      episode_ids=("ep0001", "ep0002"),
+      low_disk=True,
+    ),
+    before_export=lambda ep, _path: callbacks.append(("before", ep.episode_id)),
+    after_export=lambda ep, _path: callbacks.append(("after", ep.episode_id)),
+  )
+  assert loaded == list(masters) and len(sync_calls) == 1
+  assert callbacks == [
+    (phase, ep.episode_id) for ep in episodes[:2] for phase in ("before", "after")
+  ]
+  assert len(list((tmp_path / "out/base").glob("*.rrd"))) == 2
+  for ep in episodes[:2]:
+    with Recording(tmp_path / "out/base" / f"{sid}_{ep.episode_id}.rrd") as rec:
+      for slot, shift in [("cam00", 0), ("cam01", -0.27)]:
+        times, gyro = rec.scalars(schema.imu_signal(slot, "gyro"), 3)
+        selected = (
+          t[(t + shift >= ep.capture_start) & (t + shift <= ep.capture_end)] + shift
+        )
+        np.testing.assert_allclose(times, selected, atol=1e-9)
+        assert np.all(gyro == 0)
+        assert rec.row(schema.camera(slot))["clock_shift"] == [shift]
+        assert rec.row(schema.lens(slot, "rear"))
+        for lens in schema.LENSES:
+          frames = rec.series(f"/{schema.video(slot, lens)}")
+          assert frames.num_rows > 0

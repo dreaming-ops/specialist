@@ -1,5 +1,6 @@
 """Insta360 H.264 ingest, losslessly remuxed to fix an SPS rerun's parser rejects."""
 
+import math
 import subprocess
 from collections.abc import Iterable
 from pathlib import Path
@@ -14,27 +15,85 @@ from specialist_dataset import schema
 from specialist.loader.audio_sync import resolve_ffmpeg
 
 
-def normalize_h264(src: Path, dst: Path) -> Path:
+def normalize_h264(
+  src: Path, dst: Path, *, seek: float | None = None, stop: float | None = None
+) -> Path:
   """Remux ``src``'s video stream into a clean MP4 at ``dst`` (stream copy)."""
   cmd = [
     resolve_ffmpeg(),
     "-y",
     "-loglevel",
     "error",
+    *([] if seek is None else ["-ss", f"{seek:.9f}", "-copyts"]),
     "-i",
     str(src),
+    *([] if stop is None else ["-to", f"{stop:.9f}"]),
     "-map",
     "0:v:0",
     "-c",
     "copy",
     "-bsf:v",
     "h264_metadata",
+    *(
+      []
+      if seek is None
+      else ["-avoid_negative_ts", "disabled", "-movie_timescale", "1000000000"]
+    ),
     str(dst),
   ]
   result = subprocess.run(cmd, capture_output=True, text=True)
   if result.returncode != 0:
     raise RuntimeError(f"ffmpeg remux of {src} failed: {result.stderr.strip()}")
   return dst
+
+
+def _remux_window(
+  src: Path, window: tuple[float, float]
+) -> tuple[float, float | None] | None:
+  """Seekable zero-origin H.264 without B-frames; retain complete boundary GOPs.
+
+  Other formats retain the original full-file path. Only packet headers around
+  the end boundary are scanned; no decoding or whole-file packet scan is needed.
+  """
+  import av
+
+  start, end = window
+  if not all(math.isfinite(t) for t in window) or end <= max(0.0, start):
+    return None
+  with av.open(str(src)) as container:
+    stream = container.streams.video[0]
+    if (
+      stream.codec_context.name != "h264"
+      or stream.codec_context.has_b_frames
+      or stream.start_time != 0
+      or stream.time_base is None
+      or stream.duration is None
+    ):
+      return None
+    duration = float(stream.duration * stream.time_base)
+    if start <= 0 and end >= duration:
+      return None
+    # A tiny lead avoids rounding a boundary seek past its preceding keyframe.
+    seek = max(0.0, start - 0.001)
+    container.seek(
+      int(min(end, duration) / stream.time_base), stream=stream, backward=True
+    )
+    for packet in container.demux(stream):
+      if packet.size and packet.pts is not None and packet.is_keyframe:
+        at = float(packet.pts * packet.time_base)
+        if round(at * schema.NS_PER_SECOND) > round(end * schema.NS_PER_SECOND):
+          return seek, at
+    return seek, None
+
+
+def _first_packet_time(mp4: Path) -> float:
+  import av
+
+  with av.open(str(mp4)) as container:
+    for packet in container.demux(container.streams.video[0]):
+      if packet.size and packet.pts is not None:
+        return float(packet.pts * packet.time_base)
+  raise ValueError(f"{mp4}: the selected window contains no video packets")
 
 
 def materialized_video(
@@ -46,8 +105,17 @@ def materialized_video(
   each lens early so no temporary MP4 is needed while writing the final RRD.
   """
   try:
-    normalized = normalize_h264(src, temporary)
-    store = video_chunks(normalized, entity, time_shift=shift, window=window).collect()
+    bounds = _remux_window(src, (window[0] - shift, window[1] - shift))
+    if bounds is None:
+      normalized = normalize_h264(src, temporary)
+      origin = 0.0
+    else:
+      normalized = normalize_h264(src, temporary, seek=bounds[0], stop=bounds[1])
+      # Mp4Reader starts at zero even when the MP4 preserves absolute PTS.
+      origin = _first_packet_time(normalized)
+    store = video_chunks(
+      normalized, entity, time_shift=shift + origin, window=window
+    ).collect()
     return store.stream()
   finally:
     temporary.unlink(missing_ok=True)

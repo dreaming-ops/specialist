@@ -135,6 +135,7 @@ def test_anchor_chain_resolves_each_frame_on_its_own() -> None:
 def test_a_thread_builds_its_detector_once() -> None:
   """Native teardown corrupts the heap beside another detector."""
   assert tag_detection._thread_detector() is tag_detection._thread_detector()
+  assert tag_detection._thread_detector().params["nthreads"] == 1
 
 
 def test_detector_teardown_reclaims_its_memory() -> None:

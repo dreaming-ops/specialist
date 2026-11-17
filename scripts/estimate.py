@@ -1,5 +1,6 @@
 """VI-BA driver: per-camera prep, one joint bundle in the reference anchor's world."""
 
+import os
 import sys
 import tempfile
 from collections import Counter
@@ -189,11 +190,16 @@ def main(args: Args) -> None:
   blueprints_dir = args.output_dir / "blueprints"
   blueprints_dir.mkdir(parents=True, exist_ok=True)
   rbl = blueprints_dir / "specialist.rbl"
-  blueprint_for_slots(
-    [c.slot for c in estimate.cameras],
-    anchor_tag_ids=sorted(estimate.world_T_anchor),
-    anchor_tag_size=args.anchor.tag_size,
-  ).save(schema.APPLICATION_ID, str(rbl))
+  partial_blueprint = rbl.with_suffix(f".{os.getpid()}.rbl")
+  try:
+    blueprint_for_slots(
+      [c.slot for c in estimate.cameras],
+      anchor_tag_ids=sorted(estimate.world_T_anchor),
+      anchor_tag_size=args.anchor.tag_size,
+    ).save(schema.APPLICATION_ID, str(partial_blueprint))
+    partial_blueprint.replace(rbl)
+  finally:
+    partial_blueprint.unlink(missing_ok=True)
   mark("layers written")
   print(f"Wrote {rrd_path}, {viz_path} and {rbl}")
 
