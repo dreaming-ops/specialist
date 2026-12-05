@@ -1,0 +1,41 @@
+{
+  "tcp_in_adapter_m": [
+    0.0,
+    -0.0277,
+    0.149
+  ],
+  "tcp_in_link6_m": [
+    -0.0,
+    0.0277,
+    0.1385
+  ],
+  "tcp_rpy_in_link6": [
+    0.349066,
+    0.0,
+    0.0
+  ],
+  "approach_in_link6": [
+    0.0,
+    -0.34202,
+    0.93969
+  ],
+  "jaw_in_link6": [
+    1.0,
+    0.0,
+    0.0
+  ],
+  "camera_side_in_tcp": "+y",
+  "pad_gap_m_in_cad_pose": 0.0381,
+  "stock_yam_tcp_in_link6_m": [
+    0.0,
+    0.0,
+    0.1347
+  ],
+  "ee_mass_kg": 0.45,
+  "ee_com_in_link6_m": [
+    -0.00077,
+    0.04181,
+    0.07481
+  ],
+  "status": "CAD-derived; adapter seating (+-1 mm along z) and mass not yet measured on the robot"
+}
